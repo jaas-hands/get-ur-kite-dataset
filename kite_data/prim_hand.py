@@ -15,6 +15,13 @@ The hands are built from primitives, not LEAP meshes: the palm is a box and each
   * optional coupled joints (sample_coupling, added 2026-11-21; docs/coupling_and_wrist_proposal.md): in a coupled body,
     a finger's last flexion joint follows the previous flexion joint, q_last = m * q_prev (a URDF/MJCF "mimic" joint).
 
+prim_x (sample_spec_x, added 2026-11-28; ids X0000...; PRIM_X holds every probability and range): an extended generator on
+its own RNG stream that adds mixed per-finger layouts, 5-joint fingers and thumbs, palm-embedded "cmc" joints (a tilted
+proximal joint inside the palm whose geometry-less child carries the finger to its knuckle), 2-DOF thumb bases (abduction +
+twist), tilted flexion axes, staggered knuckles, per-finger length ratios and jittered phalanx fractions. Its new FingerSpec /
+PrimSpec fields default to None and are dropped from the descriptor when absent, so prim output is byte-identical
+(scripts/check_prim_identity.py). Non-box palms are not implemented (Collider and the template use box palms).
+
 Output matches what LEAP variants write, so it plugs into the same pipeline:
   * hand.json in the descriptor format getkite.decoder.robots.leap_desc reads, plus "family": "prim";
   * template.npz (link, pos, normal, region, fps, link_names);
@@ -43,7 +50,8 @@ FAMILY = "prim"
 LAYOUTS = ("flex", "abd_first", "abd_second")
 NOMINAL_PALM = (0.085, 0.095, 0.028)  # width (y), length (z), thickness (x), metres
 NOMINAL_FINGER_LEN = 0.10
-PHALANX_FRACTIONS = {1: (1.0,), 2: (0.55, 0.45), 3: (0.45, 0.30, 0.25), 4: (0.34, 0.27, 0.21, 0.18)}
+PHALANX_FRACTIONS = {1: (1.0,), 2: (0.55, 0.45), 3: (0.45, 0.30, 0.25), 4: (0.34, 0.27, 0.21, 0.18),
+                     5: (0.28, 0.24, 0.20, 0.16, 0.12)}  # 5: prim_x only
 RANGES = {
     "palm_scale": (0.7, 1.4),
     "hand_scale": (0.85, 1.2),
@@ -61,6 +69,29 @@ RANGES = {
 FLEX_LOWER = -0.15
 # Coupling (sample_coupling): drawn from its own RNG stream, so every other spec feature is unchanged.
 COUPLING = {"p_body": 0.5, "p_finger": 0.75, "mult": (0.5, 1.2)}
+# prim_x (sample_spec_x, 2026-11-28; Stage 0 of the larger-data plan): extended generator. Every axis is an independent random choice with
+# the probabilities / ranges below, fixed before generation and never tuned on evaluation hands. Own RNG stream
+# (crc32(b"prim_x")); everything not listed here is drawn exactly as in sample_spec (RANGES), except finger_scale, which
+# the per-finger length ratio replaces.
+PRIM_X = {
+    "p_mixed_layout": 0.5,  # each finger (thumb included) draws its own layout; else one hand-level layout
+    "p_finger_5": 0.25,  # long finger: 5 joints, else uniform 2-4 (before an optional palm joint)
+    "p_palm_joint": 0.3,  # per long finger: a proximal palm-embedded ("cmc") joint, counted as a joint of the finger
+    "palm_joint_z": (0.3, 0.6),  # its height in the palm, x palm length
+    # its axis: the flexion axis (+y) tilted by U(20, 60) deg towards the distal axis (+z), i.e. rotated about the palmar normal,
+    # as Shadow's LFJ5 (menagerie: flexion axis rotated 55 deg about the palmar normal towards distal); the sign makes flexing
+    # it drift the finger towards the palm centre line (cupping)
+    "palm_joint_tilt_deg": (20.0, 60.0),
+    "palm_joint_limits": (-0.1, (0.4, 0.8)),  # lower, U(upper)
+    "p_thumb_5": 0.25,  # thumb: 5 joints, else uniform 2-4
+    "p_thumb_2dof_base": 0.5,  # thumb base = abduction + twist at the same point (needs >= 3 thumb joints)
+    "flex_tilt_deg": (-15.0, 15.0),  # per finger: every flexion axis rotated about the joint's local z
+    "stagger": (0.0, 0.25),  # per long finger: knuckle height = L x (1 - U), depth capped by stagger_cap_phalanx
+    "stagger_cap_phalanx": 0.5,  # knuckle depth below the palm top <= this x the first phalanx (keeps it outside the palm)
+    "length_ratio": (0.7, 1.3),  # per long finger (replaces finger_scale)
+    "phalanx_dirichlet": 30.0,  # phalanx fractions ~ Dirichlet(concentration x nominal fractions)
+    "max_dof": 24,  # decoder J_MAX: a body with more joints is redrawn
+}
 
 
 @dataclass
@@ -75,6 +106,9 @@ class FingerSpec:
     mount_rpy: list
     limits: list  # (lower, upper) per joint
     mimic: list | None = None  # per joint: None (independent) or [source joint k in this finger, multiplier]
+    # prim_x only (absent -> None, dropped from the descriptor, so prim output is unchanged):
+    axes: list | None = None  # per joint: unit axis in the joint frame (default: _axis(joint type))
+    palm_offset: list | None = None  # palm joint ("cmc", joint 0): offset from it to the knuckle, in its own frame
 
 
 @dataclass
@@ -86,10 +120,14 @@ class PrimSpec:
     layout: str
     palm_size: list  # width, length, thickness
     fingers: list = field(default_factory=list)  # list[FingerSpec]
+    variant: str | None = None  # None = prim; "prim_x" (dropped from the descriptor when None)
 
     @property
     def topology(self) -> str:
-        """e.g. 'L3.4.2-T3-abd_first' (joints per long finger, thumb joints, layout)."""
+        """e.g. 'L3.4.2-T3-abd_first' (joints per long finger, thumb joints, layout). prim_x: 'XLcff.afff-Tatff', the
+        joint types per finger proximal -> distal (c palm joint, a abduction, t twist, f flexion)."""
+        if self.variant == "prim_x":
+            return type_topology(self)
         longs = [f.n_joints for f in self.fingers if f.name != "thumb"]
         th = [f.n_joints for f in self.fingers if f.name == "thumb"]
         nc = self.n_coupled
@@ -170,6 +208,115 @@ def sample_spec(index: int, seed: int, attempt: int = 0) -> PrimSpec:
     return PrimSpec(sid, seed, index, attempt, layout, [W, L, T], fingers)
 
 
+JOINT_CODE = {"flex": "f", "abd": "a", "twist": "t", "cmc": "c"}
+
+
+def type_topology(spec: PrimSpec) -> str:
+    """Ordered joint-type topology of any prim / prim_x spec: 'XL' + long fingers' type codes joined by '.', '-T' + thumb's
+    codes (or 0). Old bodies map onto it too (flex -> ffff, abd_first -> afff, abd_second -> faff)."""
+    code = lambda f: "".join(JOINT_CODE[t] for t in f.joint_types)  # noqa: E731
+    longs = [code(f) for f in spec.fingers if f.name != "thumb"]
+    th = [code(f) for f in spec.fingers if f.name == "thumb"]
+    return f"XL{'.'.join(longs)}-T{th[0] if th else 0}"
+
+
+def joint_layout(spec: PrimSpec) -> tuple:
+    """Layout = sorted tuple of per-finger joint counts (non-fixed joints palm -> tip, mimic and palm joints included)."""
+    return tuple(sorted(f.n_joints for f in spec.fingers))
+
+
+def _rot_z(a: float) -> np.ndarray:
+    return axis_rotation(np.array([0.0, 0.0, 1.0]), a)
+
+
+def sample_spec_x(index: int, seed: int, attempt: int = 0) -> PrimSpec:
+    """prim_x (PRIM_X): deterministic in (seed, index, attempt), own RNG stream. Same frames and geometry rules as
+    sample_spec, plus mixed layouts, 5-joint fingers and thumbs, palm-embedded joints, 2-DOF thumb bases, tilted flexion
+    axes, staggered knuckles, per-finger length ratios and jittered phalanx fractions. Draws are consumed whether or not
+    an option is taken, so each axis is independent of the others' outcomes."""
+    X = PRIM_X
+    rng = np.random.default_rng([seed, index, attempt, zlib.crc32(b"prim_x")])
+    U = lambda k: float(rng.uniform(*RANGES[k]))  # noqa: E731
+    UX = lambda k: float(rng.uniform(*X[k]))  # noqa: E731
+    hand_layout = LAYOUTS[int(rng.integers(len(LAYOUTS)))]
+    mixed = bool(rng.random() < X["p_mixed_layout"])
+    n_long = int(rng.integers(1, 5))
+    has_thumb = bool(rng.random() < 0.8) or n_long == 1
+    W, L, T = NOMINAL_PALM[0] * U("palm_scale"), NOMINAL_PALM[1] * U("palm_scale"), NOMINAL_PALM[2]
+    hand_scale = U("hand_scale")
+    spacing = (0.80 * W) / max(n_long, 1)
+    ys = [0.0] if n_long == 1 else list(np.linspace(0.40 * W - spacing / 2, -0.40 * W + spacing / 2, n_long))
+    splay_step = np.deg2rad(U("splay_deg"))
+    conc = X["phalanx_dirichlet"]
+
+    def n_joints(p5):
+        five, n = bool(rng.random() < p5), int(rng.integers(2, 5))
+        return 5 if five else n
+
+    def flex_axes(types):
+        R = _rot_z(np.deg2rad(UX("flex_tilt_deg")))
+        return [(R @ _axis("flex")).tolist() if t == "flex" else _axis(t).tolist() for t in types]
+
+    fingers = []
+    for i, y in enumerate(ys):
+        own = LAYOUTS[int(rng.integers(len(LAYOUTS)))]
+        lay = own if mixed else hand_layout
+        n = n_joints(X["p_finger_5"])
+        types, same = _joint_types(n, lay, False, rng)
+        n_phal = n - sum(same)
+        flen = NOMINAL_FINGER_LEN * hand_scale * UX("length_ratio")
+        fr = rng.dirichlet(conc * np.asarray(PHALANX_FRACTIONS[n_phal]))
+        lens = [float(flen * f * U("link_scale")) for f in fr]
+        r = min(U("radius") * hand_scale, spacing / 2 - 0.001, 0.45 * min(lens))
+        splay = splay_step * (i - (n_long - 1) / 2)
+        lim = [(FLEX_LOWER, U("flex_upper")) if t == "flex" else (-(a := U("abd_half")), a) for t in types]
+        axes = flex_axes(types)
+        zk = L - min(L * UX("stagger"), X["stagger_cap_phalanx"] * lens[0])
+        palm = bool(rng.random() < X["p_palm_joint"])
+        zc, tilt = L * UX("palm_joint_z"), np.deg2rad(UX("palm_joint_tilt_deg"))
+        up, sgn = float(rng.uniform(*X["palm_joint_limits"][1])), (1.0 if rng.random() < 0.5 else -1.0)
+        mount, offset = [0.0, float(y), float(zk)], None
+        if palm:  # axis (0, cos a, s sin a): flexing moves the finger palmar (+x) and drifts it towards y = 0 when s = -sign(y)
+            s = -float(np.sign(y)) if abs(y) > 1e-9 else sgn
+            Rm = axis_rotation(np.array([1.0, 0.0, 0.0]), float(splay))
+            offset = (Rm.T @ np.array([0.0, 0.0, zk - zc])).tolist()
+            mount = [0.0, float(y), float(zc)]
+            types, same = ["cmc"] + types, [True] + same
+            lim = [(X["palm_joint_limits"][0], up)] + lim
+            axes = [[0.0, float(np.cos(tilt)), float(s * np.sin(tilt))]] + axes
+        fingers.append(FingerSpec(f"f{i}", len(types), types, same, lens, r, mount, [float(splay), 0.0, 0.0], lim,
+                                  axes=axes, palm_offset=offset))
+    if has_thumb:
+        own = LAYOUTS[int(rng.integers(len(LAYOUTS)))]
+        lay = own if mixed else hand_layout
+        n = n_joints(X["p_thumb_5"])
+        two = bool(rng.random() < X["p_thumb_2dof_base"]) and n >= 3
+        if two:
+            types, same = ["abd", "twist"] + ["flex"] * (n - 2), [True, True] + [False] * (n - 2)
+        else:
+            types, same = _joint_types(n, lay, True, rng)
+        n_phal = n - sum(same)
+        tlen = NOMINAL_FINGER_LEN * hand_scale * U("thumb_len")
+        fr = rng.dirichlet(conc * np.asarray(PHALANX_FRACTIONS[n_phal]))
+        lens = [float(tlen * f * U("link_scale")) for f in fr]
+        r = min(U("radius") * hand_scale * 1.1, 0.45 * min(lens))
+        lim = []
+        for t in types:
+            if t == "flex":
+                lim.append((FLEX_LOWER, U("flex_upper")))
+            elif t == "twist":
+                lim.append((-0.3, float(rng.uniform(0.9, 1.4))))
+            else:
+                lim.append((-(a := U("abd_half")), a))
+        axes = flex_axes(types)
+        mount = [T / 2 * float(rng.uniform(0.0, 0.8)), -W / 2 - 0.25 * r, L * U("thumb_height")]
+        rpy = [float(np.deg2rad(U("thumb_out_deg"))), 0.0, 0.0]
+        roll = float(np.deg2rad(U("thumb_roll_deg")))
+        fingers.append(FingerSpec("thumb", n, types, same, lens, r, mount, rpy + [roll], lim, axes=axes))
+    return PrimSpec(f"X{index:04d}", seed, index, attempt, "mixed" if mixed else hand_layout, [W, L, T], fingers,
+                    variant="prim_x")
+
+
 def sample_coupling(spec: PrimSpec, seed: int) -> PrimSpec:
     """Copy of spec with coupled joints. Deterministic in (seed, spec.index, spec.attempt) through a stream separate from
     sample_spec's, so all other features are unchanged. The body is coupled with probability p_body; then each finger
@@ -240,7 +387,8 @@ class PrimHand(Hand):
             origin = make_transform(f.mount_xyz, R)
             for k, (t, (lo, hi)) in enumerate(zip(f.joint_types, f.limits)):
                 child = f"{f.name}_l{k}"
-                j = HandJoint(f"{f.name}_j{k}", f.name, k, parent, child, origin, _axis(t), float(lo), float(hi),
+                ax = _axis(t) if f.axes is None else np.asarray(f.axes[k], float) / np.linalg.norm(f.axes[k])
+                j = HandJoint(f"{f.name}_j{k}", f.name, k, parent, child, origin, ax, float(lo), float(hi),
                               1.0, 8.0, False, parent_dof=last_dof)
                 mm = f.mimic[k] if f.mimic else None
                 if mm is None:
@@ -253,7 +401,9 @@ class PrimHand(Hand):
                 self.joints.append(j)
                 self.links.append(child)
                 self.region[child] = f.name
-                if f.same_point[k]:
+                if f.same_point[k] and t == "cmc":  # palm joint: its geometry-less child carries the finger to its knuckle
+                    origin = make_transform(f.palm_offset)
+                elif f.same_point[k]:
                     origin = np.eye(4)
                 else:
                     ln = f.link_lengths[phal]
@@ -407,10 +557,15 @@ class PrimHand(Hand):
                      if j.mimic is not None else {})
                   for j in self.joints]
         spec = asdict(self.spec)
-        for f in spec["fingers"]:  # uncoupled bodies keep the pre-coupling descriptor exactly
-            if f.get("mimic") is None:
-                f.pop("mimic", None)
-        return {"id": self.id, "family": FAMILY, "topology": self.spec.topology,
+        for f in spec["fingers"]:  # uncoupled bodies keep the pre-coupling descriptor exactly; prim keeps pre-prim_x
+            for key in ("mimic", "axes", "palm_offset"):
+                if f.get(key) is None:
+                    f.pop(key, None)
+        if spec.get("variant") is None:
+            spec.pop("variant", None)
+        x = self.spec.variant == "prim_x"
+        return {"id": self.id, "family": FAMILY, **({"variant": "prim_x", "layout": list(joint_layout(self.spec))} if x else {}),
+                "topology": self.spec.topology,
                 "fingers": [f.name for f in self.spec.fingers], "n_dof": self.n_dof, "spec": spec,
                 "dof_names": [j.name for j in self.dof_joints],
                 "links": [{"name": l, "region": self.region[l],
@@ -419,7 +574,8 @@ class PrimHand(Hand):
                            "parent_joint": None if l == PALM else self.link_parent_joint[l].name} for l in self.links],
                 "joints": joints,
                 "generator": {"kite_data": __version__, "module": "kite_data.prim_hand", "lock_angle": 0.0,
-                              "ranges": RANGES} | ({"coupling": COUPLING} if self.spec.n_coupled else {})}
+                              "ranges": RANGES} | ({"coupling": COUPLING} if self.spec.n_coupled else {})
+                | ({"sampler": "sample_spec_x", "prim_x": PRIM_X, "phalanx_fractions": PHALANX_FRACTIONS} if x else {})}
 
 
 def spec_from_dict(d: dict) -> PrimSpec:
